@@ -61,6 +61,23 @@ def main():
     health = wait_for(f"{base}/healthz", a.wait)
     print(f"  healthz: {json.dumps(health, sort_keys=True)}")
 
+    # The service answers before its database does - deliberately, since the
+    # database is optional. So when a database is REQUIRED, keep asking until
+    # it connects or the deadline passes, instead of judging the first answer.
+    #
+    # This was found the hard way: the first GitLab run started the app and
+    # Postgres together, the app served /healthz immediately, and the check
+    # failed on `database: error` while Postgres was still initialising. The
+    # app was right, the check was impatient.
+    if a.require_database and health.get("database") != "connected":
+        deadline = time.monotonic() + a.wait
+        while time.monotonic() < deadline:
+            time.sleep(3)
+            health = get(f"{base}/healthz")
+            if health.get("database") == "connected":
+                print(f"  database connected after waiting")
+                break
+
     failures = []
     if health.get("status") != "ok":
         failures.append(f"status is {health.get('status')!r}, not 'ok'")

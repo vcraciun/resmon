@@ -83,6 +83,10 @@ build:image:
       docker run -d --name db-$CI_JOB_ID --network itest-$CI_JOB_ID \
         -e POSTGRES_USER=resmon -e POSTGRES_PASSWORD=itest -e POSTGRES_DB=resmon \
         postgres:16-alpine
+      for i in $(seq 30); do
+        docker exec db-$CI_JOB_ID pg_isready -U resmon -d resmon >/dev/null 2>&1 && break
+        sleep 2
+      done
       docker run -d --name app-$CI_JOB_ID --network itest-$CI_JOB_ID \
         -e DATABASE_URL=postgresql://resmon:itest@db-$CI_JOB_ID:5432/resmon \
         -e ENVIRONMENT=itest "$IMAGE:$TAG"
