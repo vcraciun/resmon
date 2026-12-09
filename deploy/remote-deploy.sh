@@ -46,6 +46,22 @@ PREVIOUS=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.v
             "${COMPOSE_PROJECT_NAME}-app-1" 2>/dev/null || true)
 echo "   currently running: ${PREVIOUS:-nothing}"
 
+# Authenticate to the registry, if it needs it.
+#
+# GHCR serves this image publicly, so the GitHub pipeline sets nothing and the
+# pull just works. Our own GitLab registry is private, so the GitLab pipeline
+# passes a deploy token scoped to read_registry and nothing else - it cannot
+# push, cannot read the repository, cannot touch another project.
+#
+# The same script therefore serves both platforms, which is the point of it
+# being a script rather than a list of steps in one CI definition.
+if [ -n "${REGISTRY_USER:-}" ] && [ -n "${REGISTRY_PASSWORD:-}" ]; then
+    registry_host=${IMAGE%%/*}
+    echo "== logging in to ${registry_host}"
+    printf '%s' "$REGISTRY_PASSWORD" \
+        | docker login "$registry_host" --username "$REGISTRY_USER" --password-stdin
+fi
+
 # Pull before stopping anything. A failed pull - wrong tag, expired
 # credentials, registry down - then costs nothing, instead of leaving the
 # environment down while you debug.

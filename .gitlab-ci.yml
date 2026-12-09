@@ -1,0 +1,130 @@
+# resmon, in GitLab's dialect - and on our own hardware.
+#
+# Compare with .github/workflows/ci.yml. The pipeline is the same shape:
+#
+#   test ──► image ──► deploy
+#
+# What is genuinely different, and worth the comparison:
+#
+#   * the registry is OURS. ghcr.io becomes gitlab.devops.lab:5050, and the
+#     credentials are injected the same way ($CI_REGISTRY_PASSWORD is GitLab's
+#     equivalent of $GITHUB_TOKEN). The registry is a choice independent of
+#     the CI platform - that is the whole lesson of running both.
+#
+#   * there is no composite action. GitLab has no equivalent of
+#     `uses: ./.github/actions/deploy`; the reuse primitives are `extends:`,
+#     `!reference` and `include:`. Since the real work already lives in
+#     deploy/remote-deploy.sh and deploy/check.py, there is nothing to
+#     duplicate - which is exactly why those were written as scripts.
+#
+#   * this deploys to a THIRD environment on port 8082, beside the two the
+#     GitHub pipeline owns. Two CI systems deploying the same service to the
+#     same host, without colliding, because COMPOSE_PROJECT_NAME differs.
+
+stages: [test, image, deploy]
+
+default:
+  tags: [docker]
+
+variables:
+  # $CI_REGISTRY_IMAGE is gitlab.devops.lab:5050/root/resmon - GitLab derives
+  # it from the project path, so it is never hardcoded.
+  IMAGE: $CI_REGISTRY_IMAGE
+  ENVIRONMENT: gitlab
+  HOST_PORT: "8082"
+  GIT_DEPTH: "20"
+
+# ---------------------------------------------------------------------- test --
+test:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install --quiet -r requirements.txt pytest
+    # No DATABASE_URL, exactly as on GitHub: one of these tests asserts the
+    # service works without a database.
+    - python -m pytest -q
+
+# --------------------------------------------------------------------- image --
+image:
+  stage: image
+  image: docker:28-cli
+  script:
+    - apk add --no-cache python3
+    # The tag scheme is identical to the GitHub pipeline, so the deployment's
+    # version assertion means the same thing on both.
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then TAG="${CI_COMMIT_TAG#v}"; else TAG="sha-$CI_COMMIT_SHORT_SHA"; fi
+      echo "TAG=$TAG" | tee image.env
+    - . ./image.env
+    # $CI_REGISTRY_USER / $CI_REGISTRY_PASSWORD are injected per job and expire
+    # with it. Nothing of ours is stored to make this work.
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker build --build-arg "APP_VERSION=$TAG" -t "$IMAGE:$TAG" .
+    # Integration check against the image, with a real Postgres - the same
+    # assertion the GitHub pipeline makes.
+    #
+    # `python - <args>` reads the script from stdin, so check.py runs inside a
+    # container on the stack's own network without mounting anything. That
+    # matters here: this job talks to the HOST's docker daemon through a
+    # mounted socket, so any -v path would refer to the host, not to this
+    # job's checkout.
+    - |
+      docker network create itest-$CI_JOB_ID
+      docker run -d --name db-$CI_JOB_ID --network itest-$CI_JOB_ID \
+        -e POSTGRES_USER=resmon -e POSTGRES_PASSWORD=itest -e POSTGRES_DB=resmon \
+        postgres:16-alpine
+      docker run -d --name app-$CI_JOB_ID --network itest-$CI_JOB_ID \
+        -e DATABASE_URL=postgresql://resmon:itest@db-$CI_JOB_ID:5432/resmon \
+        -e ENVIRONMENT=itest "$IMAGE:$TAG"
+      set +e
+      docker run --rm -i --network itest-$CI_JOB_ID python:3.12-slim \
+        python - "http://app-$CI_JOB_ID:8000" --version "$TAG" \
+        --environment itest --require-database --expect-readings 1 --wait 90 \
+        < deploy/check.py
+      rc=$?
+      set -e
+      [ $rc -ne 0 ] && docker logs --tail 40 app-$CI_JOB_ID
+      docker rm -f app-$CI_JOB_ID db-$CI_JOB_ID >/dev/null
+      docker network rm itest-$CI_JOB_ID >/dev/null
+      exit $rc
+    - docker push "$IMAGE:$TAG"
+    - docker push "$IMAGE:$TAG" >/dev/null && echo "pushed $IMAGE:$TAG"
+  artifacts:
+    reports:
+      dotenv: image.env
+
+# -------------------------------------------------------------------- deploy --
+deploy:
+  stage: deploy
+  image: alpine:3.21
+  needs: [image]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+  environment:
+    name: gitlab
+    url: http://77.42.88.41:8082
+  script:
+    - apk add --no-cache openssh-client python3 curl
+    # DEPLOY_SSH_KEY is a File-type CI variable, so GitLab writes it to a path
+    # and gives us the path. That avoids the newline mangling that bites every
+    # attempt to pass a private key as a plain string.
+    - install -m 600 "$DEPLOY_SSH_KEY" /tmp/deploy_key
+    - ssh-keyscan -H "$DEPLOY_HOST" >> /etc/ssh/ssh_known_hosts 2>/dev/null
+    - ssh -i /tmp/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p /opt/resmon-$ENVIRONMENT"
+    - scp -i /tmp/deploy_key compose.yaml deploy/remote-deploy.sh deploy/check.py
+        "$DEPLOY_USER@$DEPLOY_HOST:/opt/resmon-$ENVIRONMENT/"
+    # The identical script the GitHub pipeline calls. REGISTRY_USER/PASSWORD
+    # are a project deploy token scoped to read_registry only - it cannot push
+    # an image, read the source, or see another project.
+    - |
+      ssh -i /tmp/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" \
+        "IMAGE='$IMAGE' IMAGE_TAG='$TAG' ENVIRONMENT='$ENVIRONMENT' \
+         HOST_PORT='$HOST_PORT' POSTGRES_PASSWORD='$POSTGRES_PASSWORD' \
+         REGISTRY_USER='$REGISTRY_USER' REGISTRY_PASSWORD='$REGISTRY_PASSWORD' \
+         bash /opt/resmon-$ENVIRONMENT/remote-deploy.sh"
+    # And proved from outside the host, as before.
+    - python3 deploy/check.py "http://$DEPLOY_HOST:$HOST_PORT"
+        --version "$TAG" --environment "$ENVIRONMENT" --require-database
+  after_script:
+    - rm -f /tmp/deploy_key
