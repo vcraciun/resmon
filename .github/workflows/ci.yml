@@ -137,23 +137,13 @@ jobs:
             -e DATABASE_URL=postgresql://resmon:itest@db:5432/resmon \
             -e ENVIRONMENT=itest \
             "${IMAGE}:${{ steps.meta.outputs.tag }}"
-          for i in $(seq 30); do
-            curl -fsS localhost:8000/healthz >/dev/null 2>&1 && break; sleep 2
-          done
-          echo "--- healthz ---"
-          curl -fsS localhost:8000/healthz | tee /tmp/h.json
-          python3 -c "
-import json; d=json.load(open('/tmp/h.json'))
-assert d['status']=='ok', d
-assert d['database']=='connected', 'the image cannot reach Postgres: %s' % d
-assert d['version']=='${{ steps.meta.outputs.tag }}', d
-print('OK: image healthy, database connected, version correct')"
-          echo "--- a reading must survive a round trip through the database ---"
-          curl -fsS localhost:8000/api/metrics >/dev/null
-          curl -fsS localhost:8000/api/history | python3 -c "
-import json,sys; r=json.load(sys.stdin)['readings']
-assert len(r) >= 1, 'nothing was written to the database'
-print('OK: %d reading(s) stored and read back' % len(r))"
+          # One call asserts all of it: healthy, correct version, database
+          # actually connected, and a reading that survives a round trip.
+          python3 deploy/check.py http://localhost:8000 \
+            --version "${{ steps.meta.outputs.tag }}" \
+            --environment itest \
+            --require-database \
+            --expect-readings 1
           docker rm -f app db >/dev/null; docker network rm itest >/dev/null
 
   # --------------------------------------------------------------- staging --

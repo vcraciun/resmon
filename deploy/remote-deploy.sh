@@ -55,35 +55,22 @@ docker compose pull --quiet app
 echo "== starting"
 docker compose up -d --remove-orphans
 
-# Wait for health rather than sleeping. `sleep 30` is a bet that the service
-# starts in under thirty seconds and a waste of thirty seconds when it starts
-# in two.
-echo "== waiting for /healthz"
-deadline=$((SECONDS + 120))
-while :; do
-    body=$(curl -fsS --max-time 3 "http://127.0.0.1:${HOST_PORT}/healthz" 2>/dev/null || true)
-    if [ -n "$body" ]; then
-        echo "   $body"
-        break
-    fi
-    if [ "$SECONDS" -ge "$deadline" ]; then
-        echo "FAILED: no healthy response within 120s" >&2
-        echo "--- app logs ---" >&2
-        docker compose logs --tail 40 app >&2 || true
-        exit 1
-    fi
-    sleep 3
-done
-
-# Health alone is not proof of deployment: the OLD container is also healthy.
-# Checking the reported version is what distinguishes "it works" from "the new
-# one works", and catches a silently cached image tag.
-echo "== verifying the running version"
-reported=$(curl -fsS "http://127.0.0.1:${HOST_PORT}/healthz" \
-           | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-echo "   reported: ${reported}   expected: ${IMAGE_TAG}"
-if [ "$reported" != "$IMAGE_TAG" ]; then
-    echo "FAILED: the service is healthy but running '${reported}', not '${IMAGE_TAG}'" >&2
+# Wait for health rather than sleeping, and assert the version while we are
+# there. `sleep 30` is a bet that the service starts in under thirty seconds,
+# and a waste of thirty seconds when it starts in two.
+#
+# check.py is the same script CI runs against the image and against the public
+# URL, so "healthy" means the same thing in all three places.
+echo "== waiting for a healthy new version"
+if ! python3 ./check.py "http://127.0.0.1:${HOST_PORT}" \
+        --version "$IMAGE_TAG" \
+        --environment "$ENVIRONMENT" \
+        --require-database \
+        --wait 120; then
+    echo "--- app logs ---" >&2
+    docker compose logs --tail 40 app >&2 || true
+    echo "--- db logs ---" >&2
+    docker compose logs --tail 15 db >&2 || true
     exit 1
 fi
 

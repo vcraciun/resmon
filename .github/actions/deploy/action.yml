@@ -44,7 +44,7 @@ runs:
       run: |
         ssh -i ~/.ssh/deploy "${{ inputs.user }}@${{ inputs.host }}" \
             "mkdir -p /opt/resmon-${{ inputs.environment }}"
-        scp -i ~/.ssh/deploy compose.yaml deploy/remote-deploy.sh \
+        scp -i ~/.ssh/deploy compose.yaml deploy/remote-deploy.sh deploy/check.py \
             "${{ inputs.user }}@${{ inputs.host }}:/opt/resmon-${{ inputs.environment }}/"
 
     - name: Deploy
@@ -67,14 +67,11 @@ runs:
         # The remote script already checked /healthz from inside the machine.
         # This checks it through the firewall, from the internet, which is a
         # different claim and the one users care about.
-        body=$(curl -fsS --max-time 10 \
-               "http://${{ inputs.host }}:${{ inputs.host-port }}/healthz")
-        echo "$body"
-        python3 -c "
-import json; d=json.loads('''$body''')
-assert d['version']=='${{ inputs.image-tag }}', d
-assert d['environment']=='${{ inputs.environment }}', d
-print('OK: reachable from outside, correct version and environment')"
+        python3 deploy/check.py \
+          "http://${{ inputs.host }}:${{ inputs.host-port }}" \
+          --version "${{ inputs.image-tag }}" \
+          --environment "${{ inputs.environment }}" \
+          --require-database
 
     - name: Clean up the key
       if: always()
