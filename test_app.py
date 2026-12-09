@@ -52,6 +52,21 @@ def test_service_works_without_a_database():
         assert c.get("/api/history").get_json() == {"readings": []}
 
 
+def test_health_reports_a_known_database_state():
+    """Regression guard.
+
+    An earlier version computed the database state once, at import, and stored
+    it in app.config. That produced two failure modes: 'unknown' when the key
+    was missing, and a permanent 'error' when the app started before Postgres.
+    The state is now evaluated per request, so the only valid answers are these
+    three.
+    """
+    with resmon.app.test_client() as c:
+        state = c.get("/healthz").get_json()["database"]
+    assert state in ("connected", "disabled", "error"), state
+    assert state == "disabled", "no DATABASE_URL, so it must say disabled"
+
+
 def test_metrics_endpoint_is_json():
     with resmon.app.test_client() as c:
         r = c.get("/api/metrics")

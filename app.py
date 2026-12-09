@@ -123,14 +123,18 @@ def db_connect():
     return psycopg.connect(DATABASE_URL, connect_timeout=3)
 
 
-def db_init():
-    """Create the table if it is missing. Safe to call on every start."""
-    if not DATABASE_URL:
-        return "disabled"
-    try:
-        with db_connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
+_schema_ready = False
+
+
+def ensure_schema():
+    """Make sure the table exists. Raises if the database is unreachable."""
+    global _schema_ready
+    with db_connect() as conn, conn.cursor() as cur:
+        if _schema_ready:
+            cur.execute("SELECT 1")
+            return
+        cur.execute(
+            """
                 CREATE TABLE IF NOT EXISTS readings (
                     id           BIGSERIAL PRIMARY KEY,
                     recorded_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -141,8 +145,29 @@ def db_init():
                     disk_percent REAL        NOT NULL
                 )
                 """
-            )
-            conn.commit()
+        )
+        conn.commit()
+        _schema_ready = True
+
+
+def db_state():
+    """The database's state right now, not at startup.
+
+    This used to be computed once, at import, and stored in app.config. When
+    the app won the race against Postgres - which it does whenever the database
+    is still running initdb - /healthz reported `error` for the rest of the
+    container's life, while writes worked perfectly. A health check that is
+    wrong in the reassuring direction is bad; one that is wrong in the alarming
+    direction makes every deployment look broken, so people stop reading it.
+
+    Two further reasons not to cache it: gunicorn runs several workers, each
+    with its own module state, so the answer would depend on which worker took
+    your request; and a database that goes away later would never be noticed.
+    """
+    if not DATABASE_URL:
+        return "disabled"
+    try:
+        ensure_schema()
         return "connected"
     except Exception as exc:  # noqa: BLE001 - we report, we do not crash
         app.logger.warning("database unavailable: %s", exc)
@@ -153,6 +178,10 @@ def db_record(m):
     if not DATABASE_URL:
         return False
     try:
+        # Creating the table on first use rather than only at startup means the
+        # app recovers on its own from being started before the database, and
+        # from a database that was restored empty.
+        ensure_schema()
         with db_connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO readings (hostname, environment, cpu_percent,"
@@ -201,7 +230,7 @@ def healthz():
         "status": "ok",
         "version": APP_VERSION,
         "environment": ENVIRONMENT,
-        "database": app.config.get("DB_STATE", "unknown"),
+        "database": db_state(),
     })
 
 
@@ -275,11 +304,8 @@ def index():
          f"{m['disk']['used_gb']} / {m['disk']['total_gb']} GB"),
     ]
     return render_template_string(
-        PAGE, m=m, rows=rows, history=db_history(10),
-        db=app.config.get("DB_STATE", "unknown"))
+        PAGE, m=m, rows=rows, history=db_history(10), db=db_state())
 
-
-app.config["DB_STATE"] = db_init()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
