@@ -45,7 +45,17 @@ test:
     - python -m pytest -q
 
 # --------------------------------------------------------------------- image --
-image:
+# NOT named `image`. GitLab reserves a handful of top-level keywords -
+# image, services, stages, types, before_script, after_script, variables,
+# cache, include - and a job using one of those names fails the whole pipeline
+# with a message that never mentions the collision:
+#
+#     "image name should be a string"
+#
+# and no jobs at all, so there is nothing to read a log from. GitHub has no
+# such restriction, which is exactly the sort of difference that makes a
+# mechanical translation between the two break in a confusing way.
+build:image:
   stage: image
   image: docker:28-cli
   script:
@@ -87,8 +97,7 @@ image:
       docker rm -f app-$CI_JOB_ID db-$CI_JOB_ID >/dev/null
       docker network rm itest-$CI_JOB_ID >/dev/null
       exit $rc
-    - docker push "$IMAGE:$TAG"
-    - docker push "$IMAGE:$TAG" >/dev/null && echo "pushed $IMAGE:$TAG"
+    - . ./image.env && docker push "$IMAGE:$TAG" && echo "pushed $IMAGE:$TAG"
   artifacts:
     reports:
       dotenv: image.env
@@ -97,7 +106,7 @@ image:
 deploy:
   stage: deploy
   image: alpine:3.21
-  needs: [image]
+  needs: [build:image]
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
