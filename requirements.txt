@@ -1,0 +1,11 @@
+# Pinned exactly, not with >=.
+#
+# A CI build that resolves "latest compatible" is a build whose result depends
+# on the day you ran it. The whole promise of a container image - that what you
+# tested is what you deploy - dies at the first unpinned dependency.
+#
+# Bump these deliberately, in a commit, so a pipeline failure has a cause.
+Flask==3.1.0
+gunicorn==23.0.0
+psutil==6.1.1
+psycopg[binary]==3.2.3

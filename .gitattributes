@@ -1,0 +1,3 @@
+# LF everywhere. remote-deploy.sh is executed on a Linux server; with CRLF it
+# fails as "$'\r': command not found", which tells you nothing about the cause.
+* text=auto eol=lf

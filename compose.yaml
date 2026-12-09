@@ -1,0 +1,61 @@
+# Two containers: the app we build, and a Postgres we do not.
+#
+# This file is copied to the server by the deploy job and used there. The same
+# file serves staging and production; everything that differs between them is an
+# environment variable, which is what lets us claim the two environments are
+# comparable:
+#
+#   ENVIRONMENT   staging | production      shown in the UI and stored per row
+#   HOST_PORT     8081    | 8080            the only thing the firewall sees
+#   IMAGE_TAG     main    | 1.2.3           staging tracks main, production a tag
+#   COMPOSE_PROJECT_NAME  resmon-staging | resmon-production
+#
+# The project name is what keeps the two deployments from colliding: it prefixes
+# container, network and volume names. Without it the second `compose up`
+# quietly replaces the first.
+
+services:
+  app:
+    # No `build:` here on purpose. The server pulls the image CI built and
+    # tested; it does not rebuild it. Building on the deploy target means
+    # deploying something no pipeline ever saw.
+    image: ${IMAGE:-ghcr.io/vcraciun/resmon}:${IMAGE_TAG:-main}
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-8080}:8000"
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      DATABASE_URL: postgresql://resmon:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/resmon
+      # See the comment at the top of app.py: without these the dashboard
+      # reports the container's resources while claiming they are the host's.
+      PROCFS_PATH: /host/proc
+      HOST_ROOT: /host/root
+    volumes:
+      - /proc:/host/proc:ro
+      - /:/host/root:ro
+    depends_on:
+      db:
+        # Waits for Postgres to answer, not merely to start. `depends_on` without
+        # a condition only orders container creation, which is the reason so
+        # many stacks fail on first boot and work on restart.
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: resmon
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: resmon
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U resmon -d resmon"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Not published. The database is reachable only on the compose network, so
+    # there is no port to firewall and no password to brute-force from outside.
+
+volumes:
+  pgdata:

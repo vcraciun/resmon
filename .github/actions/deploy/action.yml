@@ -1,0 +1,82 @@
+# A composite action: the deploy steps, written once.
+#
+# Staging and production differ by four values. Without this file those steps
+# are copy-pasted into two jobs, and the copies drift - usually the day someone
+# fixes a bug in the staging copy only. A composite action lives in the same
+# repository, needs no publishing, and is referenced as `uses: ./.github/actions/deploy`.
+#
+# It uses plain ssh rather than a marketplace action, for two reasons: you can
+# read every line of what touches your server, and the same five commands move
+# to GitLab in section 4 unchanged.
+
+name: Deploy resmon
+description: Copy the compose stack to a host over ssh and bring up the new image
+
+inputs:
+  host:              { required: true,  description: target hostname or IP }
+  user:              { required: true,  description: ssh user }
+  ssh-key:           { required: true,  description: private key, from a secret }
+  image:             { required: true,  description: image without tag }
+  image-tag:         { required: true,  description: immutable tag to deploy }
+  environment:       { required: true,  description: staging or production }
+  host-port:         { required: true,  description: port to publish on the host }
+  postgres-password: { required: true,  description: database password }
+
+runs:
+  using: composite
+  steps:
+    - name: Install the deploy key
+      shell: bash
+      run: |
+        mkdir -p ~/.ssh && chmod 700 ~/.ssh
+        # The quotes matter: without them the shell collapses the newlines and
+        # ssh rejects the key with a message about an invalid format.
+        printf '%s\n' "${{ inputs.ssh-key }}" > ~/.ssh/deploy
+        chmod 600 ~/.ssh/deploy
+        # Pin the host key instead of disabling the check. StrictHostKeyChecking=no
+        # accepts whatever answers, which is the whole attack. Pinning on first
+        # use is weaker than shipping a known fingerprint, but it is honest
+        # about what it does and it fails if the key changes mid-run.
+        ssh-keyscan -H "${{ inputs.host }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+    - name: Copy the stack
+      shell: bash
+      run: |
+        ssh -i ~/.ssh/deploy "${{ inputs.user }}@${{ inputs.host }}" \
+            "mkdir -p /opt/resmon-${{ inputs.environment }}"
+        scp -i ~/.ssh/deploy compose.yaml deploy/remote-deploy.sh \
+            "${{ inputs.user }}@${{ inputs.host }}:/opt/resmon-${{ inputs.environment }}/"
+
+    - name: Deploy
+      shell: bash
+      run: |
+        # Secrets are passed as environment variables to the remote shell, not
+        # written into a file on the server and not baked into the image.
+        # GitHub masks them in the log; an `echo` of one still leaks, so do not.
+        ssh -i ~/.ssh/deploy "${{ inputs.user }}@${{ inputs.host }}" \
+          "IMAGE='${{ inputs.image }}' \
+           IMAGE_TAG='${{ inputs.image-tag }}' \
+           ENVIRONMENT='${{ inputs.environment }}' \
+           HOST_PORT='${{ inputs.host-port }}' \
+           POSTGRES_PASSWORD='${{ inputs.postgres-password }}' \
+           bash /opt/resmon-${{ inputs.environment }}/remote-deploy.sh"
+
+    - name: Prove it from outside the host
+      shell: bash
+      run: |
+        # The remote script already checked /healthz from inside the machine.
+        # This checks it through the firewall, from the internet, which is a
+        # different claim and the one users care about.
+        body=$(curl -fsS --max-time 10 \
+               "http://${{ inputs.host }}:${{ inputs.host-port }}/healthz")
+        echo "$body"
+        python3 -c "
+import json; d=json.loads('''$body''')
+assert d['version']=='${{ inputs.image-tag }}', d
+assert d['environment']=='${{ inputs.environment }}', d
+print('OK: reachable from outside, correct version and environment')"
+
+    - name: Clean up the key
+      if: always()
+      shell: bash
+      run: rm -f ~/.ssh/deploy

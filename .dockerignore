@@ -1,0 +1,12 @@
+# Everything not copied into the image. This is a build-speed and a secrecy
+# measure at once: whatever lands in the build context can end up in a layer.
+.git
+.github
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+test_app.py
+compose.yaml
+README.md
+.env
