@@ -97,11 +97,16 @@ build:image:
         < deploy/check.py
       rc=$?
       set -e
-      [ $rc -ne 0 ] && docker logs --tail 40 app-$CI_JOB_ID
+      if [ $rc -ne 0 ]; then docker logs --tail 40 app-$CI_JOB_ID; fi
       docker rm -f app-$CI_JOB_ID db-$CI_JOB_ID >/dev/null
       docker network rm itest-$CI_JOB_ID >/dev/null
-      exit $rc
-    - . ./image.env && docker push "$IMAGE:$TAG" && echo "pushed $IMAGE:$TAG"
+      # NOT `exit $rc`. GitLab concatenates every script line into ONE shell,
+      # so `exit 0` here ends the whole job - successfully - and silently skips
+      # every line below, including the push. The first run of this pipeline
+      # went green, pushed nothing, and the deploy job then failed with
+      # "not found" on an image that had never left the runner.
+      if [ $rc -ne 0 ]; then exit 1; fi
+    - docker push "$IMAGE:$TAG" && echo "pushed $IMAGE:$TAG"
   artifacts:
     reports:
       dotenv: image.env
